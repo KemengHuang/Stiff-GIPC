@@ -13,6 +13,7 @@
 //#include "mIPC.h"
 #include <vector>
 #include <cuda_runtime.h>
+#include <stdexcept>
 #include <string>
 #include <sstream>
 #include <math/eigen_data.h>
@@ -21,6 +22,20 @@
 #include <Eigen/Core>
 #include <core/body_boundary_type.h>
 
+namespace gipc
+{
+class SimpleSceneImporter;
+
+// Half-open interval in the combined, transformed vertex array.
+struct VertexRange
+{
+    int offset = 0;
+    int count  = 0;
+
+    int begin() const { return offset; }
+    int end() const { return offset + count; }
+};
+}  // namespace gipc
 
 class mesh_obj
 {
@@ -119,16 +134,49 @@ class tetrahedra_obj
 
     tetrahedra_obj();
     int getVertNeighbors();
-    //void InitMesh(int type, double scale);
+    bool load_parts(const std::string& filename);
+    bool load_animation(const std::string& filename, double scale, double3 transform);
+    void getSurface();
+    bool output_tetrahedraMesh(const std::string& filename);
+
+    bool output_tetrahedraMesh_reorder(const std::string&      filename,
+                                       const std::vector<uint32_t>& new_order,
+                                       const std::vector<uint32_t>& order_map);
+
+    // The predicate sees world coordinates. Return the number of newly fixed
+    // FEM vertices, preserving all existing boundary conditions.
+    template <typename Predicate>
+    int fix_vertices(gipc::VertexRange range, Predicate&& predicate)
+    {
+        // ABD vertices form a prefix. Validate before adding offset and count.
+        if(range.offset < abd_vertexOffset || range.offset > vertexNum
+           || range.count < 0 || range.count > vertexNum - range.offset)
+            throw std::out_of_range("fix_vertices requires a valid FEM vertex range");
+
+        int newly_fixed = 0;
+        for(int i = range.begin(); i < range.end(); ++i)
+        {
+            const auto& position = vertexes[i];
+            if(boundaryTypies[i] == 0 && predicate(position))
+            {
+                boundaryTypies[i] = 1;
+                ++newly_fixed;
+            }
+        }
+        return newly_fixed;
+    }
+
+  private:
+    friend class gipc::SimpleSceneImporter;
+#ifdef GIPC_SCENE_TESTING
+    friend struct LegacyMeshTestAccess;
+#endif
+
     bool load_tetrahedraMesh(const std::string& filename,
                              double             scale,
-                             //   double             youngth_module,
                              double3        position_offset,
                              gipc::BodyType body_type = gipc::BodyType::FEM,
                              BodyBoundaryType body_boundary_type = BodyBoundaryType::Free);
-
-    bool load_parts(const std::string& filename);
-
 
     bool load_tetrahedraMesh(const std::string&     filename,
                              const Eigen::Matrix4d& transform,
@@ -146,20 +194,11 @@ class tetrahedra_obj
     bool load_triMesh(const std::string& filename, const Eigen::Matrix4d& transform, int boundaryType);
 
 
-    bool load_animation(const std::string& filename, double scale, double3 transform);
     bool load_tetrahedraMesh_IPC_TetMesh(const std::string& filename,
                                          double             scale,
                                          double3            position_offset,
                                          bool               isfixed);
-    //void load_test(double scale, int num = 1);
-    void getSurface();
-    bool output_tetrahedraMesh(const std::string& filename);
 
-    bool output_tetrahedraMesh_reorder(const std::string&      filename,
-                                       const std::vector<uint32_t>& new_order,
-                                       const std::vector<uint32_t>& order_map);
-
-  private:
     bool abd_load_phase         = true;
     int  current_body_id        = 0;
     int  current_body_point_num = 0;

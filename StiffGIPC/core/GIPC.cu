@@ -30,6 +30,27 @@ using namespace Eigen;
 
 namespace
 {
+class ScopedCudaEvent
+{
+  public:
+    ScopedCudaEvent() { CUDA_SAFE_CALL(cudaEventCreate(&m_event)); }
+    ~ScopedCudaEvent() noexcept { (void)cudaEventDestroy(m_event); }
+    ScopedCudaEvent(const ScopedCudaEvent&)            = delete;
+    ScopedCudaEvent& operator=(const ScopedCudaEvent&) = delete;
+
+    void record() const { CUDA_SAFE_CALL(cudaEventRecord(m_event)); }
+
+    float elapsed_since(const ScopedCudaEvent& start) const
+    {
+        float ms;
+        CUDA_SAFE_CALL(cudaEventElapsedTime(&ms, start.m_event, m_event));
+        return ms;
+    }
+
+  private:
+    cudaEvent_t m_event;
+};
+
 struct MaxDouble
 {
     __host__ __device__ double operator()(double lhs, double rhs) const
@@ -4843,7 +4864,7 @@ __global__ void _checkSelfCloseVal(const double3* _vertexes,
     double dist2   = _selfConstraintVal(_vertexes, MMCVIDI);
     if(dist2 < _close_collisionVal[idx])
     {
-        *_isChange = 1;
+        atomicExch(_isChange, 1);
     }
 }
 
@@ -6454,7 +6475,7 @@ __global__ void _checkGroundCloseVal(const double3* vertexes,
 
     if(dist2 < _closeConstraintVal[idx])
     {
-        *_isChange = 1;
+        atomicExch(_isChange, 1);
     }
 }
 
@@ -8385,6 +8406,7 @@ __global__ void _calFrictionLastH_DistAndTan(const double3*    _vertexes,
 /// </summary>
 void GIPC::FREE_DEVICE_MEM()
 {
+    clearCloseConstraints();
     _MatIndex.release();
     _collisonPairs.release();
     _ccd_collisonPairs.release();
@@ -8654,8 +8676,10 @@ void GIPC::computeGroundGradientAndHessian(double3* _gradient)
 
 void GIPC::computeCloseGroundVal()
 {
+    h_close_gpNum = 0;
+    CUDA_SAFE_CALL(cudaMemset(_close_gpNum, 0, sizeof(uint32_t)));
     int numbers = h_gpNum;
-    if(h_gpNum <= 0)
+    if(numbers <= 0)
         return;
     const unsigned int threadNum = default_threads;
     int                blockNum  = (numbers + threadNum - 1) / threadNum;  //
@@ -8668,6 +8692,8 @@ void GIPC::computeCloseGroundVal()
                                                     _closeConstraintVal,
                                                     _close_gpNum,
                                                     numbers);
+    CUDA_SAFE_CALL(cudaMemcpy(&h_close_gpNum, _close_gpNum.data(),
+                              sizeof(h_close_gpNum), cudaMemcpyDeviceToHost));
 }
 
 bool GIPC::checkCloseGroundVal()
@@ -9107,6 +9133,8 @@ void GIPC::calFrictionHessian(device_TetraData& TetMesh)
 
 void GIPC::computeSelfCloseVal()
 {
+    h_close_cpNum = 0;
+    CUDA_SAFE_CALL(cudaMemset(_close_cpNum, 0, sizeof(uint32_t)));
     int numbers = h_cpNum[0];
     if(numbers <= 0)
         return;
@@ -9114,6 +9142,8 @@ void GIPC::computeSelfCloseVal()
     int                blockNum  = (numbers + threadNum - 1) / threadNum;  //
     _calSelfCloseVal<<<blockNum, threadNum>>>(
         _vertexes, _collisonPairs, _closeMConstraintID, _closeMConstraintVal, _close_cpNum, dTol, numbers);
+    CUDA_SAFE_CALL(cudaMemcpy(&h_close_cpNum, _close_cpNum.data(),
+                              sizeof(h_close_cpNum), cudaMemcpyDeviceToHost));
 }
 
 bool GIPC::checkSelfCloseVal()
@@ -10699,14 +10729,7 @@ double GIPC::computeEnergy(device_TetraData& TetMesh)
 int GIPC::calculateMovingDirection(device_TetraData& TetMesh, int cpNum, int preconditioner_type)
 {
     gipc::Timer timer{"solve_linear_system"};
-    auto        iter = 0;
-
-    iter = m_global_linear_system->solve_linear_system();
-
-
-    auto& json = gipc::Statistics::instance().at_current_frame();
-    json["newton"].back()["pcg"]["iterations"] = iter;
-    return iter;
+    return m_global_linear_system->solve_linear_system();
 }
 
 
@@ -10900,41 +10923,32 @@ void GIPC::postLineSearch(device_TetraData& TetMesh, double alpha)
     {
         initKappa(TetMesh);
     }
-    else
+#ifdef ADAPTIVE_KAPPA
+    // The accepted step may have reordered or resized the DCD lists.
+    // Compare the previous primitives before replacing the snapshot.
+    else if(checkCloseGroundVal() || checkSelfCloseVal())
     {
-
-        bool updateKappa = checkCloseGroundVal();
-        if(!updateKappa)
-        {
-            updateKappa = checkSelfCloseVal();
-        }
-        if(updateKappa)
-        {
-            Kappa *= 2.0;
-            upperBoundKappa(Kappa);
-        }
-        tempFree_closeConstraint();
-        tempMalloc_closeConstraint();
-        CUDA_SAFE_CALL(cudaMemset(_close_cpNum, 0, sizeof(uint32_t)));
-        CUDA_SAFE_CALL(cudaMemset(_close_gpNum, 0, sizeof(uint32_t)));
-
-        computeCloseGroundVal();
-
-        computeSelfCloseVal();
+        Kappa *= 2.0;
+        upperBoundKappa(Kappa);
     }
-    //printf("------------------------------------------Kappa: %f\n", Kappa);
+    captureCloseConstraints();
+#endif
 }
 
-void GIPC::tempMalloc_closeConstraint()
+void GIPC::captureCloseConstraints()
 {
     _closeConstraintID.resize_discard(h_gpNum);
     _closeConstraintVal.resize_discard(h_gpNum);
     _closeMConstraintID.resize_discard(h_cpNum[0]);
     _closeMConstraintVal.resize_discard(h_cpNum[0]);
+    computeCloseGroundVal();
+    computeSelfCloseVal();
 }
 
-void GIPC::tempFree_closeConstraint()
+void GIPC::clearCloseConstraints()
 {
+    h_close_gpNum = 0;
+    h_close_cpNum = 0;
     _closeConstraintID.clear();
     _closeConstraintVal.clear();
     _closeMConstraintID.clear();
@@ -10944,10 +10958,7 @@ double maxCOllisionPairNum = 0;
 double totalCollisionPairs = 0;
 double total_Cg_count      = 0;
 double timemakePd          = 0;
-#include <vector>
-#include <fstream>
-std::vector<int> iterV;
-int              GIPC::solve_subIP(device_TetraData& TetMesh,
+int GIPC::solve_subIP(device_TetraData& TetMesh,
                       double&           time0,
                       double&           time1,
                       double&           time2,
@@ -10958,35 +10969,18 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
     std::cout << "solve_subIP >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>"
               << std::endl;
 
-    stats_at_current_frame["newton"] = gipc::Json::array();
-
-    int iterCap = 10000, k = 0;
+    constexpr int iterCap   = 10000;
+    int           completed = 0;
+    ScopedCudaEvent start, end0, end1, end2, end3, end4;
 
     CUDA_SAFE_CALL(cudaMemset(_moveDir, 0, vertexNum * sizeof(double3)));
-    double totalTimeStep = 0;
     double beta          = 1;
     int    Kmin          = 6;
     bool   semi_implicit = true;
-    for(; k < iterCap; ++k)
+    while(completed < iterCap)
     {
-        stats_at_current_frame["newton"].push_back(gipc::Json::object());
-
-        totalCollisionPairs += h_cpNum[0];
-        maxCOllisionPairNum =
-            (maxCOllisionPairNum > h_cpNum[0]) ? maxCOllisionPairNum : h_cpNum[0];
-        cudaEvent_t start, end0, end1, end2, end3, end4;
-        cudaEventCreate(&start);
-        cudaEventCreate(&end0);
-        cudaEventCreate(&end1);
-        cudaEventCreate(&end2);
-        cudaEventCreate(&end3);
-        cudaEventCreate(&end4);
-
-        //printf("\n\n\ncollision num  %d\n\n\n", h_cpNum[0]+h_gpNum);
-
-        cudaEventRecord(start);
-        timemakePd += computeGradientAndHessian(TetMesh);
-
+        start.record();
+        const auto make_pd_time = computeGradientAndHessian(TetMesh);
 
         double* movement_queue =
             pcg_data.prepare_reduction_queue(vertexNum, default_threads);
@@ -11009,17 +11003,16 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
         //                        * sqrt(Newton_solver_threshold * Newton_solver_threshold * bboxDiagSize2)
         //                        * IPC_dt * IPC_dt);
 
-        if(k && gradVanish)
+        if(completed && gradVanish)
         {
             break;
         }
-        cudaEventRecord(end0);
+        end0.record();
 
-        auto cg_count = calculateMovingDirection(TetMesh, h_cpNum[0], pcg_data.P_type);
-        //std::cout << "[" << k << "]"
-        //          << "cg_count = " << cg_count << std::endl;
-        total_Cg_count += cg_count;
-        cudaEventRecord(end1);
+        // Line search rebuilds the contact set, so save the count used by this solve.
+        const auto pair_count = h_cpNum[0];
+        const auto cg_count = calculateMovingDirection(TetMesh, pair_count, pcg_data.P_type);
+        end1.record();
         double alpha = 1.0, slackness_a = 0.8, slackness_m = 0.8;
 
         alpha = std::min(alpha, ground_largestFeasibleStepSize(slackness_a));
@@ -11050,65 +11043,43 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
             }
         }
 
-        cudaEventRecord(end2);
+        end2.record();
         //printf("alpha:  %f\n", alpha);
 
         bool isStop = lineSearch(TetMesh, alpha, alpha_CFL);
 
-        cudaEventRecord(end3);
+        end3.record();
         postLineSearch(TetMesh, alpha);
-        //computeGradientAndHessian(TetMesh);
-        cudaEventRecord(end4);
+        end4.record();
 
         CUDA_SAFE_CALL(cudaDeviceSynchronize());
-        float time00, time11, time22, time33, time44;
-        cudaEventElapsedTime(&time00, start, end0);
-        cudaEventElapsedTime(&time11, end0, end1);
-        //total_Cg_time += time1;
-        cudaEventElapsedTime(&time22, end1, end2);
-        cudaEventElapsedTime(&time33, end2, end3);
-        cudaEventElapsedTime(&time44, end3, end4);
-        time0 += time00;
-        time1 += time11;
-        time2 += time22;
-        time3 += time33;
-        time4 += time44;
-        ////*cflTime = ptime;
-        //printf("time0 = %f,  time1 = %f,  time2 = %f,  time3 = %f,  time4 = %f\n",
-        //       time00,
-        //       time11,
-        //       time22,
-        //       time33,
-        //       time44);
-        (cudaEventDestroy(start));
-        (cudaEventDestroy(end0));
-        (cudaEventDestroy(end1));
-        (cudaEventDestroy(end2));
-        (cudaEventDestroy(end3));
-        (cudaEventDestroy(end4));
-        totalTimeStep += alpha;
-        if(k + 1 >= Kmin)
+        time0 += end0.elapsed_since(start);
+        time1 += end1.elapsed_since(end0);
+        time2 += end2.elapsed_since(end1);
+        time3 += end3.elapsed_since(end2);
+        time4 += end4.elapsed_since(end3);
+
+        // Count the update before the beta exit, but skip the convergence-only pass.
+        ++completed;
+        timemakePd += make_pd_time;
+        total_Cg_count += cg_count;
+        totalCollisionPairs += pair_count;
+        maxCOllisionPairNum = std::max<double>(maxCOllisionPairNum, pair_count);
+        auto& updates = stats_at_current_frame["newton"];
+        updates.push_back(gipc::Json::object());
+        updates.back()["pcg"]["iterations"] = cg_count;
+
+        if(completed >= Kmin)
         {
             beta = (1 - alpha) * beta;
-        }
-        else
-        {
-            beta = beta;
         }
         if(semi_implicit && beta <= Newton_solver_threshold)
         {
             break;
         }
     }
-    //iterV.push_back(k);
-    //std::ofstream outiter("iterCount.txt");
-    //for(int ii = 0; ii < iterV.size(); ii++)
-    //{
-    //    outiter << iterV[ii] << std::endl;
-    //}
-    //outiter.close();
-    printf("\n\n      Kappa: %f                               iteration k:  %d\n", Kappa, k);
-    return k;
+    printf("\n\n      Kappa: %f                               iteration k:  %d\n", Kappa, completed);
+    return completed;
 }
 
 void GIPC::updateVelocities(device_TetraData& TetMesh)
@@ -11178,12 +11149,9 @@ double ttime4           = 0;
 bool   isUpdateBoundary = false;
 void   GIPC::IPC_Solver(device_TetraData& TetMesh)
 {
-    //double animation_fullRate = 0;
-    cudaEvent_t start, end0;
-    cudaEventCreate(&start);
-    cudaEventCreate(&end0);
+    ScopedCudaEvent start, end0;
     double alpha = 1;
-    cudaEventRecord(start);
+    start.record();
     //    if(isRotate&&total_Frames*IPC_dt>=2.2){
     //        isRotate = false;
     //        updateBoundary2(TetMesh);
@@ -11255,7 +11223,8 @@ void   GIPC::IPC_Solver(device_TetraData& TetMesh)
     buildFrictionSets();
 #endif
     animation_fullRate = animation_subRate;
-    int    k           = 0;
+    auto& stats = gipc::Statistics::instance();
+    stats.at_current_frame()["newton"] = gipc::Json::array();
     double time0       = 0;
     double time1       = 0;
     double time2       = 0;
@@ -11263,12 +11232,14 @@ void   GIPC::IPC_Solver(device_TetraData& TetMesh)
     double time4       = 0;
     while(true)
     {
-        //if (h_cpNum[0] > 0) return;
-        tempMalloc_closeConstraint();
-        CUDA_SAFE_CALL(cudaMemset(_close_cpNum, 0, sizeof(uint32_t)));
-        CUDA_SAFE_CALL(cudaMemset(_close_gpNum, 0, sizeof(uint32_t)));
-
+#ifdef ADAPTIVE_KAPPA
+        // Include the first accepted Newton step of this substep.
+        captureCloseConstraints();
+#endif
         totalNT += solve_subIP(TetMesh, time0, time1, time2, time3, time4);
+#ifdef ADAPTIVE_KAPPA
+        clearCloseConstraints();
+#endif
 
         double2 minMaxDist1 = minMaxGroundDist();
         double2 minMaxDist2 = minMaxSelfDist();
@@ -11280,15 +11251,7 @@ void   GIPC::IPC_Solver(device_TetraData& TetMesh)
         bool finishMotion = animation_fullRate > 0.99 ? true : false;
 
         if(finishMotion)
-        {
-            tempFree_closeConstraint();
             break;
-            //}
-        }
-        else
-        {
-            tempFree_closeConstraint();
-        }
 
         animation_fullRate += animation_subRate;
         //updateVelocities(TetMesh);
@@ -11320,11 +11283,9 @@ void   GIPC::IPC_Solver(device_TetraData& TetMesh)
     updateVelocities(TetMesh);
 
     computeXTilta(TetMesh, 1);
-    cudaEventRecord(end0);
+    end0.record();
     CUDA_SAFE_CALL(cudaDeviceSynchronize());
-    float tttime;
-    cudaEventElapsedTime(&tttime, start, end0);
-    totalTime += tttime;
+    totalTime += end0.elapsed_since(start);
     total_Frames++;
     printf("average time cost:     %f,    frame id:   %d\n", totalTime / totalNT, total_Frames);
 
@@ -11354,8 +11315,6 @@ void   GIPC::IPC_Solver(device_TetraData& TetMesh)
     outTime << "totalCgTime: " << total_Cg_count << std::endl;
     outTime.close();
 
-
-    auto& stats = gipc::Statistics::instance();
 
     stats.at_current_frame()["timer"] =
         gipc::GlobalTimer::current()->report_merged_as_json();

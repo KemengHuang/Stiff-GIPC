@@ -7,10 +7,10 @@ class PCGSolverConfig
 {
   public:
     /**
-     * \brief the maximum number of iterations will be:
-     *  dof * max_iter_ratio
+     * \brief Nonempty systems allow max(1, floor(dof * max_iter_ratio)) updates.
      */
     Float max_iter_ratio  = 0.3;
+    // Relative tolerance on r^T M^{-1} r (the squared preconditioned norm).
     Float global_tol_rate = 1e-4;
     bool  use_bsr         = true;
 };

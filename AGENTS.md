@@ -93,7 +93,7 @@ Stiff-GIPC/
 
 ### Module responsibilities
 
-- **`app/gl_main.cu`** — Creates the OpenGL window, loads meshes via `SimpleSceneImporter`, initializes CUDA, builds the IPC system, and runs the per-frame simulation loop. It is also the only file with a `main()`.
+- **`app/gl_main.cu`** — Creates the OpenGL window, loads meshes via `SimpleSceneImporter`, initializes CUDA, builds the IPC system, and runs the per-frame simulation loop.
 - **`core/GIPC.cu/.cuh`** — The main `GIPC` class holding device pointers for vertices, faces, edges, collision pairs, barrier/friction data, and the global triplet Hessian. Implements barrier energy, gradients, Hessians, line search, CCD, and Newton step logic. `core/gipc_system.cu` holds the `GIPC` methods that wire up the ABD system and the global linear system.
 - **`abd_system/`** — `ABDSystem` and `ABDSimData`: affine-body state (`q`, `q_tilde`, `q_prev`, `q_v`), Jacobians, dyadic mass, gravity, shape/kinetic energy, and system assembly. Contains the math that maps between affine DOFs and world positions.
 - **`linear_system/`** — `GlobalLinearSystem` assembles FEM + ABD subsystems (`fem_linear_subsystem`, `abd_linear_subsystem`) into a global matrix and solves it with a PCG solver (`pcg_solver`) and preconditioners (diagonal, ABD block-diagonal, FEM mass).
@@ -173,6 +173,27 @@ $env:GIPC_STEPS = "1"
 
 Set `GIPC_CASE=1` through `6` to select `set_case1()` through `set_case6()` without editing source. Set `GIPC_DUMP_STATE` to a file path to write the final device vertex array as packed binary `double3` records for numerical regression comparisons.
 
+### Loading and constraining objects
+
+Load all ABD bodies before FEM solids or cloth. Use `SimpleSceneImporter::load_abd` for affine bodies and pass a `BodyBoundaryType` if needed. JSON rigid bodies follow the same path. For FEM, use `load_fem` for tetrahedra or `load_cloth` for triangles. They return a half-open `gipc::VertexRange` in the final vertex order, including any METIS reordering. These three functions replace `load_geometry`.
+
+```cpp
+gipc::SimpleSceneImporter importer;
+importer.load_abd(mesh, body_path, body_transform, 1e5, BodyBoundaryType::Fixed);
+auto solid = importer.load_fem(mesh, solid_path, solid_transform, 1e4, preconditioner);
+auto cloth = importer.load_cloth(mesh, cloth_path, cloth_transform, preconditioner);
+mesh.fix_vertices(solid, [](const double3& v) { return v.x < -0.5; });
+mesh.fix_vertices(cloth, [](const double3&) { return true; });
+```
+
+Before upload, `fix_vertices` tests free vertices in world coordinates and returns the number newly fixed. It preserves existing constraints and rejects ranges outside the FEM portion. For other per-vertex operations use `range.begin() <= i && i < range.end()`. Each cloth contributes only its own bending edges.
+
+The private legacy tetrahedral overloads delegate to the material-aware reader. Both `x y z` and `id x y z` node records use one-based local connectivity. Legacy calls without a modulus use `1e4` for FEM, matching the bundled solids. ABD retains its existing `1e7` per-tet value. New FEM scenes should pass a modulus explicitly. The legacy IPC fixed flag only fixes the newly appended vertices.
+
+### Adaptive contact stiffness
+
+With `ADAPTIVE_KAPPA`, each substep snapshots the current ground and self-contact primitives whose squared distances are below `dTol`. After line search, compare those saved IDs at the accepted positions before rebuilding the snapshot. If any gap shrinks, double `Kappa` once and apply the existing upper bound. New contacts only establish a baseline. Clear the history between substeps. This update is separate from the ABD shape stiffness.
+
 ---
 
 ## Code Style and Conventions
@@ -216,16 +237,25 @@ clang-format -i StiffGIPC/path/to/file.cu StiffGIPC/path/to/file.cuh
 
 ## Testing
 
-`dynamic_memory_tests` exercises zero-capacity device buffers, repeated preserving growth, collision count/grow/rerun, independent full-CCD growth, global-triplet workspace growth, contact partitions that start at zero, partial-warp segmented reduction, and persistent CUB scratch.
+The optional tests run without opening a GLUT window. The CUDA tests require a GPU.
+
+- `pcg_regression` runs the production CUDA PCG loop with a diagonal test operator and identity preconditioner. It checks zero and non-finite inputs, convergence, invalid curvature, small systems and iteration limits.
+- `kappa_regression` runs the actual contact kernels in the test-enabled `gipc` executable before GLUT initialization. It checks approaching and separating contacts, simultaneous triggers, contact reordering, history reset and the stiffness cap.
+- `scene_regression` checks mixed ABD/FEM import, legacy tetrahedral loaders, vertex ranges, fixed vertices and bending edges for two cloth meshes, with and without METIS.
+- `converter_regression` checks sparse block merging and the final scan flag, including singleton inputs and workspace reuse. Use Compute Sanitizer's initcheck tool on this executable to check device reads.
 
 ```bash
-cmake --build build --config Release --target dynamic_memory_tests
+cmake -S . -B build -DBUILD_TESTING=ON
+cmake --build build --config Release --target gipc pcg_regression scene_regression converter_regression
 ctest --test-dir build -C Release --output-on-failure
 ```
+
+`pcg_solver_threshold` compares the current `rᵀ M⁻¹ r` to its initial value. With an SPD preconditioner, the default ratio of `1e-4` corresponds to a relative preconditioned residual norm of `1e-2`. Use the bundled scenes to exercise the full sparse matrix and preconditioners.
 
 ### Validation workflow
 
 - Build the project in `Release` mode.
+- For a batch run, the total number of `newton` entries across frames in `Output/stats.json` should equal `total iter` in `timeCost.txt`. Each entry represents a completed update across all substeps. The sum of `pcg.iterations` should equal `totalCgTime`.
 - Run `gipc` and load a provided scene (e.g. `wrecking-ball-simple.json`).
 - Verify that the simulation progresses without NaNs/crashes and that output meshes are written to `Output/`.
 - Compare outputs/visuals against expected behavior from the paper/video.
@@ -236,15 +266,7 @@ When modifying numerical code, prefer testing on the small included scenes first
 
 ## Mesh Preprocessing (MeshProcess)
 
-Before running a high-resolution FEM scene, tetrahedral meshes may need to be partitioned with METIS. The `MeshProcess/metis_partition` tool does this offline.
-
-Typical usage (from the repository root after building):
-
-```bash
-./build/MeshProcess/metis_partition/metis_partition <input.msh> <nparts>
-```
-
-This produces a sorted `.msh`/`.obj` and a `.part` file in `Assets/sorted_mesh/`. The `SimpleSceneImporter` and `load_mesh` code consume these `.part` files when the preconditioner type is non-zero.
+For a nonzero preconditioner type, the importer uses the linked `metis_partition` library to look up or generate the sorted FEM mesh and its `.part` file under `Assets/sorted_mesh/`. This applies to solids and cloth. ABD meshes keep their original vertex order.
 
 ---
 
@@ -280,4 +302,4 @@ This produces a sorted `.msh`/`.obj` and a `.part` file in `Assets/sorted_mesh/`
 
 ## Summary for Quick Orientation
 
-StiffGIPC is a single-CMake, C++/CUDA research application. It has no tests and no package manager manifest beyond CMake `find_package` calls. The build depends on CUDA, Eigen, FreeGLUT/GLEW, OpenGL, and nlohmann-json. The executable loads scene files from `Assets/`, runs a GPU IPC simulation loop, and visualizes with OpenGL. When editing, respect the existing mixed legacy/cuda_tools style, keep changes minimal, and validate by rebuilding and running a bundled scene.
+StiffGIPC is a C++/CUDA research application with optional regression tests. The build depends on CUDA, Eigen, FreeGLUT/GLEW, OpenGL, and nlohmann-json. The executable loads scene files from `Assets/`, runs a GPU IPC simulation loop, and visualizes with OpenGL. When editing, respect the existing mixed legacy/cuda_tools style, keep changes minimal, and validate by rebuilding and running a bundled scene.

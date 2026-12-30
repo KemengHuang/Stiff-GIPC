@@ -39,62 +39,68 @@ Eigen::Vector3d read_angular_field(const nlohmann::json& field)
 }
 
 SimpleSceneImporter::SimpleSceneImporter(std::string_view scene_file_name,
-                                         std::string_view mesh_dir,
-                                         BodyType         body_type)
+                                         std::string_view mesh_dir)
     : mesh_dir{mesh_dir}
-    , body_type{body_type}
 {
     scene_json = json::parse(std::ifstream(std::string{scene_file_name}));
 }
 
-
-void SimpleSceneImporter::load_geometry(tetrahedra_obj&  tetras,
-                                        int              Dimensions,
-                                        gipc::BodyType   bodyType,
-                                        Eigen::Matrix4d  transform,
-                                        double           YoungthM,
-                                        std::string      meth_path,
-                                        int              preconditionerType,
-                                        BodyBoundaryType body_boundary_type)
+void SimpleSceneImporter::load_abd(tetrahedra_obj&        tetras,
+                                   const std::string&     path,
+                                   const Eigen::Matrix4d& transform,
+                                   double                 young_modulus,
+                                   BodyBoundaryType       boundary)
 {
-    if(Dimensions == 3)
-    {
+    tetras.load_tetrahedraMesh(path, transform, young_modulus, BodyType::ABD, boundary);
+}
 
-        if(bodyType == gipc::BodyType::ABD)
-        {
-            tetras.load_tetrahedraMesh(meth_path, transform, YoungthM, bodyType, body_boundary_type);
-        }
-        else if(bodyType == gipc::BodyType::FEM)
-        {
-            if(preconditionerType)
-            {
-                auto paths = metis_sort(meth_path, Dimensions);
-                tetras.load_tetrahedraMesh(paths[0], transform, YoungthM, bodyType, body_boundary_type);
-                tetras.load_parts(paths[1]);
-            }
-            else
-            {
-                tetras.load_tetrahedraMesh(meth_path, transform, YoungthM, bodyType, body_boundary_type);
-            }
-        }
-    }
-    else if(Dimensions == 2)
+namespace
+{
+template <typename ReadMesh>
+VertexRange load_deformable(tetrahedra_obj&    tetras,
+                            const std::string& path,
+                            int                dimension,
+                            int                preconditioner_type,
+                            ReadMesh           read_mesh)
+{
+    const int offset = tetras.vertexNum;
+    if(preconditioner_type)
     {
-        int btype_id = 0;
-        if(body_boundary_type == BodyBoundaryType::Fixed)
-            btype_id = 1;
-        if(preconditionerType)
-        {
-
-            auto paths = metis_sort(meth_path, Dimensions);
-            tetras.load_triMesh(paths[0], transform, btype_id);
-            tetras.load_parts(paths[1]);
-        }
-        else
-        {
-            tetras.load_triMesh(meth_path, transform, btype_id);
-        }
+        const auto paths = metis_sort(path, dimension);
+        read_mesh(paths[0]);
+        tetras.load_parts(paths[1]);
     }
+    else
+    {
+        read_mesh(path);
+    }
+    return {offset, tetras.vertexNum - offset};
+}
+}  // namespace
+
+VertexRange SimpleSceneImporter::load_fem(tetrahedra_obj&        tetras,
+                                          const std::string&     path,
+                                          const Eigen::Matrix4d& transform,
+                                          double                 young_modulus,
+                                          int                    preconditioner_type)
+{
+    return load_deformable(tetras, path, 3, preconditioner_type,
+                           [&](const std::string& mesh)
+    {
+        tetras.load_tetrahedraMesh(mesh, transform, young_modulus, BodyType::FEM);
+    });
+}
+
+VertexRange SimpleSceneImporter::load_cloth(tetrahedra_obj&        tetras,
+                                            const std::string&     path,
+                                            const Eigen::Matrix4d& transform,
+                                            int                    preconditioner_type)
+{
+    return load_deformable(tetras, path, 2, preconditioner_type,
+                           [&](const std::string& mesh)
+    {
+        tetras.load_triMesh(mesh, transform, 0);
+    });
 }
 
 
@@ -129,11 +135,8 @@ void SimpleSceneImporter::import_scene(tetrahedra_obj& tetras)
         auto is_fixed = rigid_body["is_dof_fixed"].get<bool>();
 
         auto mesh_file = mesh_dir + std::string{mesh};
-        // std::cout << "mesh_file: " << mesh_file << std::endl;
         auto boundary_type = is_fixed ? BodyBoundaryType::Fixed : BodyBoundaryType::Free;
-        //tetras.load_tetrahedraMesh(mesh_file, transform, 1e8, body_type, boundary_type);
-
-        load_geometry(tetras, 3, body_type, transform, 1e7, mesh_file, 1, boundary_type);
+        load_abd(tetras, mesh_file, transform, 1e7, boundary_type);
     }
 }
 

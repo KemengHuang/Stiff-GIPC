@@ -4,6 +4,10 @@
 #include <cuda_tools/cuda_tools.h>
 #include <cuda_tools/cuda_cub_wrappers.h>
 #include <cub/block/block_reduce.cuh>
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+#include <string>
 
 
 
@@ -71,119 +75,102 @@ PCGSolver::PCGSolver(const PCGSolverConfig& cfg)
     : m_config(cfg)
 {
 }
-SizeT PCGSolver::solve(cudatool::DenseVectorView<Float> x, cudatool::CDenseVectorView<Float> b)
+SizeT PCGSolver::solve(cudatool::DenseVectorView<Float>  x,
+                       cudatool::CDenseVectorView<Float> b)
 {
     Timer timer{"pcg"};
 
     x.buffer_view().fill(0);
+    if(b.size() == 0)
+        return 0;
+
     z.resize(b.size());
     p.resize(b.size());
     r.resize(b.size());
-    //temp.resize(b.size());
     Ap.resize(b.size());
     reduction_result.resize_discard(1);
-    auto iter = pcg(x, b, m_config.max_iter_ratio * b.size());
 
-    return iter;
+    const SizeT budget = static_cast<SizeT>(m_config.max_iter_ratio * b.size());
+    return pcg(x, b, std::max<SizeT>(1, budget));
 }
 
-
-SizeT PCGSolver::pcg(cudatool::DenseVectorView<Float> x, cudatool::CDenseVectorView<Float> b, SizeT max_iter)
+SizeT PCGSolver::pcg(cudatool::DenseVectorView<Float>  x,
+                     cudatool::CDenseVectorView<Float> b,
+                     SizeT                             max_iter)
 {
-    SizeT k = 0;
+    // Reuse an inactive vector for the partial sums of each dot product.
+    auto dot = [this](DeviceDenseVector&       scratch,
+                      const DeviceDenseVector& lhs,
+                      const DeviceDenseVector& rhs)
+    {
+        return My_PCG_General_v_v_Reduction_Algorithm(
+            scratch.data(), lhs.data(), rhs.data(), reduction_result.data(), r.size());
+    };
 
     r.buffer_view().copy_from(b.buffer_view());
-
-    Float alpha, beta, rz, rz0;
-
+    apply_preconditioner(z, r);
+    Float rz = dot(p, r, z);
+    if(!std::isfinite(rz) || rz < 0)
+        throw std::runtime_error("PCG invalid initial r^T z");
+    if(rz == 0)
     {
-        //Timer timer{"preconditioner"};
-        apply_preconditioner(z, r);
+        if(dot(p, r, r) != 0)
+            throw std::runtime_error("PCG zero initial r^T z for nonzero residual");
+        return 0;
     }
 
-    {
-        //Timer timer{"dot"};
-        rz = My_PCG_General_v_v_Reduction_Algorithm(p.buffer_view().data(),
-                                                    r.buffer_view().data(),
-                                                    z.buffer_view().data(),
-                                                    reduction_result.data(),
-                                                    z.size());
-    }
-
+    const Float tolerance = m_config.global_tol_rate * rz;
     p.copy_from(z);
-    rz0 = rz;
-
-    for(k = 1; k < max_iter; ++k)
+    SizeT completed = 0;
+    while(completed < max_iter)
     {
-        {
-            //Timer timer{"spmv"};
-            // Ap = A * p
-            spmv(p.cview(), Ap.view());
-        }
+        spmv(p.cview(), Ap.view());
+        const Float pAp = dot(z, p, Ap);
+        if(!std::isfinite(pAp) || pAp <= 0)
+            throw std::runtime_error("PCG invalid p^T A p at iteration "
+                                     + std::to_string(completed + 1));
 
-        {
-            //Timer timer{"dot"};
+        const Float alpha = rz / pAp;
+        if(!std::isfinite(alpha))
+            throw std::runtime_error("PCG non-finite step length");
 
-            Float dot_res =
-                My_PCG_General_v_v_Reduction_Algorithm(z.buffer_view().data(),
-                                                       p.buffer_view().data(),
-                                                       Ap.buffer_view().data(),
-                                                       reduction_result.data(),
-                                                       z.size());
+        LaunchCudaKernal_default(z.size(),
+                                 256,
+                                 0,
+                                 update_vector_dx_r,
+                                 x.data(),
+                                 r.data(),
+                                 p.data(),
+                                 Ap.data(),
+                                 alpha,
+                                 static_cast<int>(z.size()));
+        ++completed;
 
-            alpha = rz / dot_res;
-        }
-
-        {
-            //Timer timer{"axpby"};
-            LaunchCudaKernal_default(z.size(),
-                                     256,
-                                     0,
-                                     update_vector_dx_r,
-                                     x.buffer_view().data(),
-                                     r.buffer_view().data(),
-                                     (const double*)p.buffer_view().data(),
-                                     (const double*)Ap.buffer_view().data(),
-                                     alpha,
-                                     (int)z.size());
-        }
-
-        if(std::abs(rz) <= m_config.global_tol_rate * rz0)
+        // Test the residual of the iterate we will actually return.
+        apply_preconditioner(z, r);
+        const Float rz_new = dot(Ap, r, z);
+        if(!std::isfinite(rz_new) || rz_new < 0)
+            throw std::runtime_error("PCG invalid r^T z at iteration "
+                                     + std::to_string(completed));
+        if(rz_new <= tolerance || completed == max_iter)
             break;
 
-        {
-            //Timer timer{"preconditioner"};
-            apply_preconditioner(z, r);
-        }
+        const Float beta = rz_new / rz;
+        if(!std::isfinite(beta))
+            throw std::runtime_error("PCG non-finite direction coefficient");
 
-        Float rz_new = 0;
-        {
-            //Timer timer{"dot"};
-            rz_new = My_PCG_General_v_v_Reduction_Algorithm(Ap.buffer_view().data(),
-                                                            r.buffer_view().data(),
-                                                            z.buffer_view().data(),
-                                                            reduction_result.data(),
-                                                            z.size());
-        }
-
-        beta = rz_new / rz;
-
-        {
-            //Timer timer{"axpby"};
-            LaunchCudaKernal_default(z.size(),
-                                     256,
-                                     0,
-                                     update_vector_c,
-                                     p.buffer_view().data(),
-                                     (const double*)z.buffer_view().data(),
-                                     beta,
-                                     (int)z.size());
-        }
-
+        LaunchCudaKernal_default(z.size(),
+                                 256,
+                                 0,
+                                 update_vector_c,
+                                 p.data(),
+                                 z.data(),
+                                 beta,
+                                 static_cast<int>(z.size()));
         rz = rz_new;
     }
 
-    return k;
+    return completed;
 }
 
 }  // namespace gipc

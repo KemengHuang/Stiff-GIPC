@@ -149,8 +149,8 @@ class GIPC
 
     void MALLOC_DEVICE_MEM();
 
-    void tempMalloc_closeConstraint();
-    void tempFree_closeConstraint();
+    void captureCloseConstraints();
+    void clearCloseConstraints();
 
     void FREE_DEVICE_MEM();
     void initBVH(int* _btype, int* _bodyId);

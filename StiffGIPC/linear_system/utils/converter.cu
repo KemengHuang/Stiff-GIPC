@@ -53,7 +53,8 @@ __global__ void compute_sorted_partition_kernel(int length,
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if(i >= length)
         return;
-    sorted_partition_input[i] = ij_hash[i] != ij_hash[i + 1] ? 1 : 0;
+    // ExclusiveSum reads every flag, including the final one.
+    sorted_partition_input[i] = i + 1 < length && ij_hash[i] != ij_hash[i + 1];
 }
 
 __global__ void set_row_col_from_partition_kernel(int       length,
@@ -252,11 +253,11 @@ void Converter::_make_unique_block_warp_reduction(GIPCTripletMatrix& global_trip
     using namespace cudatool;
 
     auto sorted_partition_input = global_triplets.block_temp_buffer();
-    LaunchCudaKernal_default(length - 1,
+    LaunchCudaKernal_default(length,
                              256,
                              0,
                              compute_sorted_partition_kernel,
-                             length - 1,
+                             length,
                              sorted_partition_input,
                              global_triplets.block_sort_hash_value());
     auto sorted_partition_output = global_triplets.block_index();

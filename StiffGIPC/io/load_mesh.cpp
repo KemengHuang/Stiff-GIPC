@@ -10,6 +10,7 @@
 #include "load_mesh.h"
 #include <unordered_map>
 #include <fstream>
+#include <iterator>
 #include <set>
 #include <queue>
 #include <map>
@@ -74,21 +75,18 @@ class Triangle
     }
 };
 
-void split(string str, vector<string>& v, string spacer)
+namespace
 {
-    int pos1, pos2;
-    int len = spacer.length();
-    pos1    = 0;
-    pos2    = str.find(spacer);
-    while(pos2 != string::npos)
-    {
-        v.push_back(str.substr(pos1, pos2 - pos1));
-        pos1 = pos2 + len;
-        pos2 = str.find(spacer, pos1);
-    }
-    if(pos1 != str.length())
-        v.push_back(str.substr(pos1));
+// The legacy overloads did not take a modulus. Match the bundled FEM solids.
+// The common reader still assigns its existing 1e7 modulus to ABD tets.
+constexpr double legacy_fem_young_modulus = 1e4;
+
+std::vector<std::string> mesh_fields(const std::string& line)
+{
+    std::istringstream input(line);
+    return {std::istream_iterator<std::string>(input), std::istream_iterator<std::string>()};
 }
+}  // namespace
 
 bool tetrahedra_obj::load_triMesh(const std::string& filename, double scale, double3 translate, int mboundaryType)
 {
@@ -119,6 +117,7 @@ bool tetrahedra_obj::load_triMesh(const std::string&     filename,
     }
 
     begin_load_body(filename, gipc::BodyType::FEM, boundaryType);
+    const auto first_triangle = triangles.size();
 
     ifstream ifs(filename);
     if(!ifs)
@@ -319,8 +318,10 @@ bool tetrahedra_obj::load_triMesh(const std::string&     filename,
     std::set<std::pair<int, int>>                   edge_set;
     std::map<std::pair<int, int>, std::vector<int>> edge_map;
     std::vector<Eigen::Vector2i>                    my_edges;
-    for(auto tri : triangles)
+    // Earlier cloth meshes already contributed their bending edges.
+    for(auto i = first_triangle; i < triangles.size(); ++i)
     {
+        const auto& tri = triangles[i];
         auto x = tri.x;
         auto y = tri.y;
         auto z = tri.z;
@@ -432,7 +433,6 @@ tetrahedra_obj::tetrahedra_obj()
 
 bool tetrahedra_obj::load_tetrahedraMesh(const std::string& filename,
                                          double             scale,
-                                       /*  double             youngth_module,*/
                                          double3            position_offset,
                                          gipc::BodyType     body_type,
                                          BodyBoundaryType   body_boundary_type)
@@ -523,12 +523,14 @@ bool tetrahedra_obj::load_tetrahedraMesh(const std::string&     filename,
             for(int i = 0; i < nodeNumber; i++)
             {
                 getline(ifs, line);
-                vector<std::string> nodePos;
-                std::string         spacer = " ";
-                split(line, nodePos, spacer);
-                x                          = atof(nodePos[1].c_str());
-                y                          = atof(nodePos[2].c_str());
-                z                          = atof(nodePos[3].c_str());
+                // IPC nodes are x y z. Gmsh prepends a node ID.
+                const auto fields = mesh_fields(line);
+                if(fields.size() != 3 && fields.size() != 4)
+                    throw std::runtime_error("Invalid tetrahedral node in " + filename);
+                const auto first = fields.size() - 3;
+                x = std::stod(fields[first]);
+                y = std::stod(fields[first + 1]);
+                z = std::stod(fields[first + 2]);
                 double3         d_velocity = make_double3(0, 0, 0);
                 Eigen::Vector4d V = transform * Eigen::Vector4d(x, y, z, 1);
                 double3         vertex = make_double3(V(0), V(1), V(2));
@@ -592,14 +594,21 @@ bool tetrahedra_obj::load_tetrahedraMesh(const std::string&     filename,
             {
                 getline(ifs, line);
 
-                vector<std::string> elementIndexex;
-                std::string         spacer = " ";
-                split(line, elementIndexex, spacer);
-                int elesize = elementIndexex.size();
-                index0      = atoi(elementIndexex[elesize - 4].c_str()) - 1;
-                index1      = atoi(elementIndexex[elesize - 3].c_str()) - 1;
-                index2      = atoi(elementIndexex[elesize - 2].c_str()) - 1;
-                index3      = atoi(elementIndexex[elesize - 1].c_str()) - 1;
+                const auto fields = mesh_fields(line);
+                if(fields.size() < 4)
+                    throw std::runtime_error("Invalid tetrahedral element in " + filename);
+                const auto first = fields.size() - 4;
+                auto vertex_index = [&](size_t j)
+                {
+                    const int id = std::stoi(fields[first + j]);
+                    if(id < 1 || id > nodeNumber)
+                        throw std::out_of_range("Invalid tetrahedral vertex ID in " + filename);
+                    return id - 1;
+                };
+                index0 = vertex_index(0);
+                index1 = vertex_index(1);
+                index2 = vertex_index(2);
+                index3 = vertex_index(3);
 
                 uint4 tetrahedra;
                 tetrahedra.x = index0 + vertexOffset;
@@ -638,295 +647,29 @@ bool tetrahedra_obj::load_tetrahedraMesh(const std::string&     filename,
 bool tetrahedra_obj::load_tetrahedraMesh(const std::string&     filename,
                                          const Eigen::Matrix4d& transform,
                                          gipc::BodyType         body_type,
-                                         BodyBoundaryType body_boundary_type)
+                                         BodyBoundaryType       body_boundary_type)
 {
-    begin_load_body(filename, body_type, body_boundary_type);
-
-    ifstream ifs(filename);
-    if(!ifs)
-    {
-
-        fprintf(stderr, "unable to read file %s\n", filename.c_str());
-        ifs.close();
-        exit(-1);
-        return false;
-    }
-
-    double x, y, z;
-    int    index0, index1, index2, index3;
-    string line          = "";
-    int    nodeNumber    = 0;
-    int    elementNumber = 0;
-    while(getline(ifs, line))
-    {
-        if(line.length() <= 1)
-            continue;
-        if(line.substr(1, 5) == "Nodes")
-        {
-            getline(ifs, line);
-            nodeNumber = atoi(line.c_str());
-            vertexNum += nodeNumber;
-
-            set_body_point_num(body_type, nodeNumber);
-
-            if(body_type == gipc::BodyType::ABD)
-            {
-                abd_vertexOffset += nodeNumber;
-            }
-
-            double xmin = 1e32, ymin = 1e32, zmin = 1e32;
-            double xmax = -1e32, ymax = -1e32, zmax = -1e32;
-            for(int i = 0; i < nodeNumber; i++)
-            {
-                getline(ifs, line);
-                vector<std::string> nodePos;
-                std::string         spacer = " ";
-                split(line, nodePos, spacer);
-                x                          = atof(nodePos[1].c_str());
-                y                          = atof(nodePos[2].c_str());
-                z                          = atof(nodePos[3].c_str());
-                double3         d_velocity = make_double3(0, 0, 0);
-                Eigen::Vector4d V = transform * Eigen::Vector4d(x, y, z, 1);
-                double3         vertex = make_double3(V(0), V(1), V(2));
-                //Matrix3d Constraint; Constraint.setIdentity();
-                //Vector3d force = Vector3d(0, 0, 0);
-                double3 velocity     = make_double3(0, 0, 0);
-                double3 d_pos        = make_double3(0, 0, 0);
-                double  mass         = 0;
-                int     boundaryType = 0;
-                boundaryTypies.push_back(boundaryType);
-                vertexes.push_back(vertex);
-                //forces.push_back(force);
-                velocities.push_back(velocity);
-                //Constraints.push_back(Constraint);
-                //isNBC.push_back(false);
-                //d_velocities.push_back(d_velocity);
-                masses.push_back(mass);
-                //isDelete.push_back(false);
-                //d_positions.push_back(d_pos);
-                //externalForce.push_back(Vector3d(0, 0, 0));
-
-                __GEIGEN__::Matrix3x3d constraint;
-                __GEIGEN__::__set_Mat_val(constraint, 1, 0, 0, 0, 1, 0, 0, 0, 1);
-
-                constraints.push_back(constraint);
-
-                if(xmin > vertex.x)
-                    xmin = vertex.x;
-                if(ymin > vertex.y)
-                    ymin = vertex.y;
-                if(zmin > vertex.z)
-                    zmin = vertex.z;
-                if(xmax < vertex.x)
-                    xmax = vertex.x;
-                if(ymax < vertex.y)
-                    ymax = vertex.y;
-                if(zmax < vertex.z)
-                    zmax = vertex.z;
-            }
-            minTConer = make_double3(xmin, ymin, zmin);
-            maxTConer = make_double3(xmax, ymax, zmax);
-        }
-
-        if(line.substr(1, 8) == "Elements")
-        {
-            getline(ifs, line);
-            elementNumber = atoi(line.c_str());
-            tetrahedraNum += elementNumber;
-
-            if(body_type == gipc::BodyType::ABD)
-            {
-                abd_tetOffset += elementNumber;
-            }
-
-            set_body_tet_num(body_type, elementNumber);
-
-            for(int i = 0; i < elementNumber; i++)
-            {
-                getline(ifs, line);
-
-                vector<std::string> elementIndexex;
-                std::string         spacer = " ";
-                split(line, elementIndexex, spacer);
-                int elesize = elementIndexex.size();
-                index0      = atoi(elementIndexex[elesize - 4].c_str()) - 1;
-                index1      = atoi(elementIndexex[elesize - 3].c_str()) - 1;
-                index2      = atoi(elementIndexex[elesize - 2].c_str()) - 1;
-                index3      = atoi(elementIndexex[elesize - 1].c_str()) - 1;
-
-                uint4 tetrahedra;
-                tetrahedra.x = index0 + vertexOffset;
-                tetrahedra.y = index1 + vertexOffset;
-                tetrahedra.z = index2 + vertexOffset;
-                tetrahedra.w = index3 + vertexOffset;
-                tetrahedras.push_back(tetrahedra);
-                tetra_fiberDir.push_back(make_double3(0, 0, 0));
-            }
-            break;
-        }
-    }
-    ifs.close();
-
-    double boxTVolum = (maxTConer.x - minTConer.x) * (maxTConer.y - minTConer.y)
-                       * (maxTConer.z - minTConer.z);
-    double boxVolum = (maxConer.x - minConer.x) * (maxConer.y - minConer.y)
-                      * (maxConer.z - minConer.z);
-
-    if(boxTVolum > boxVolum)
-    {
-        maxConer = maxTConer;
-        minConer = minTConer;
-    }
-    //V_prev = vertexes;
-    vertexOffset = vertexNum;
-    D12x12Num    = 0;
-    D9x9Num      = 0;
-    D6x6Num      = 0;
-    D3x3Num      = 0;
-
-    return true;
+    return load_tetrahedraMesh(
+        filename, transform, legacy_fem_young_modulus, body_type, body_boundary_type);
 }
 
-
 bool tetrahedra_obj::load_tetrahedraMesh_IPC_TetMesh(const std::string& filename,
-                                                     double  scale,
-                                                     double3 position_offset,
-                                                     bool    isfixed)
+                                                     double             scale,
+                                                     double3            position_offset,
+                                                     bool               isfixed)
 {
-
-    ifstream ifs(filename);
-    if(!ifs)
-    {
-
-        fprintf(stderr, "unable to read file %s\n", filename.c_str());
-        ifs.close();
-        exit(-1);
+    const int first = vertexNum;
+    if(!load_tetrahedraMesh(filename, scale, position_offset, gipc::BodyType::FEM))
         return false;
-    }
 
-    double x, y, z;
-    int    index0, index1, index2, index3;
-    string line          = "";
-    int    nodeNumber    = 0;
-    int    elementNumber = 0;
-    while(getline(ifs, line))
+    // Preserve the legacy velocity/constraint arrays as well as the FEM flags.
+    d_velocities.resize(vertexNum, make_double3(0, 0, 0));
+    if(isfixed)
     {
-        if(line.length() <= 1)
-            continue;
-        if(line == "$Nodes")
-        {
-            getline(ifs, line);
-            nodeNumber = atoi(line.c_str());
-            vertexNum += nodeNumber;
-
-            double xmin = 1e32, ymin = 1e32, zmin = 1e32;
-            double xmax = -1e32, ymax = -1e32, zmax = -1e32;
-            for(int i = 0; i < nodeNumber; i++)
-            {
-                getline(ifs, line);
-                vector<std::string> nodePos;
-                std::string         spacer = " ";
-                split(line, nodePos, spacer);
-                x                  = atof(nodePos[0].c_str());
-                y                  = atof(nodePos[1].c_str());
-                z                  = atof(nodePos[2].c_str());
-                double3 d_velocity = make_double3(0, 0, 0);
-                double3 vertex     = make_double3(scale * x - position_offset.x,
-                                              scale * y - position_offset.y,
-                                              scale * z - position_offset.z);
-                //Matrix3d Constraint; Constraint.setIdentity();
-                //Vector3d force = Vector3d(0, 0, 0);
-                double3 velocity     = make_double3(0, 0, 0);
-                double3 d_pos        = make_double3(0, 0, 0);
-                double  mass         = 0;
-                int     boundaryType = 0;
-                boundaryTypies.push_back(boundaryType);
-                vertexes.push_back(vertex);
-                //forces.push_back(force);
-                velocities.push_back(velocity);
-                //Constraints.push_back(Constraint);
-                //isNBC.push_back(false);
-                d_velocities.push_back(d_velocity);
-                masses.push_back(mass);
-                //isDelete.push_back(false);
-                //d_positions.push_back(d_pos);
-                //externalForce.push_back(Vector3d(0, 0, 0));
-
-
-                __GEIGEN__::Matrix3x3d constraint;
-                __GEIGEN__::__set_Mat_val(constraint, 1, 0, 0, 0, 1, 0, 0, 0, 1);
-                if(isfixed)
-                {
-                    __GEIGEN__::__set_Mat_val(constraint, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-                }
-                constraints.push_back(constraint);
-
-                if(xmin > vertex.x)
-                    xmin = vertex.x;
-                if(ymin > vertex.y)
-                    ymin = vertex.y;
-                if(zmin > vertex.z)
-                    zmin = vertex.z;
-                if(xmax < vertex.x)
-                    xmax = vertex.x;
-                if(ymax < vertex.y)
-                    ymax = vertex.y;
-                if(zmax < vertex.z)
-                    zmax = vertex.z;
-            }
-            minTConer = make_double3(xmin, ymin, zmin);
-            maxTConer = make_double3(xmax, ymax, zmax);
-        }
-
-        if(line == "$Elements")
-        {
-            getline(ifs, line);
-            elementNumber = atoi(line.c_str());
-            tetrahedraNum += elementNumber;
-            for(int i = 0; i < elementNumber; i++)
-            {
-                getline(ifs, line);
-
-                vector<std::string> elementIndexex;
-                std::string         spacer = " ";
-                split(line, elementIndexex, spacer);
-                int elesize = elementIndexex.size();
-                index0      = atoi(elementIndexex[elesize - 4].c_str()) - 1;
-                index1      = atoi(elementIndexex[elesize - 3].c_str()) - 1;
-                index2      = atoi(elementIndexex[elesize - 2].c_str()) - 1;
-                index3      = atoi(elementIndexex[elesize - 1].c_str()) - 1;
-
-                uint4 tetrahedra;
-                tetrahedra.x = index0 + vertexOffset;
-                tetrahedra.y = index1 + vertexOffset;
-                tetrahedra.z = index2 + vertexOffset;
-                tetrahedra.w = index3 + vertexOffset;
-                tetrahedras.push_back(tetrahedra);
-                tetra_fiberDir.push_back(make_double3(0, 0, 0));
-            }
-            break;
-        }
+        fix_vertices({first, vertexNum - first}, [](const double3&) { return true; });
+        for(int i = first; i < vertexNum; ++i)
+            __GEIGEN__::__set_Mat_val(constraints[i], 0, 0, 0, 0, 0, 0, 0, 0, 0);
     }
-    ifs.close();
-
-    double boxTVolum = (maxTConer.x - minTConer.x) * (maxTConer.y - minTConer.y)
-                       * (maxTConer.z - minTConer.z);
-    double boxVolum = (maxConer.x - minConer.x) * (maxConer.y - minConer.y)
-                      * (maxConer.z - minConer.z);
-
-    if(boxTVolum > boxVolum)
-    {
-        maxConer = maxTConer;
-        minConer = minTConer;
-    }
-    //V_prev = vertexes;
-    vertexOffset = vertexNum;
-    D12x12Num    = 0;
-    D9x9Num      = 0;
-    D6x6Num      = 0;
-    D3x3Num      = 0;
-
-
     return true;
 }
 

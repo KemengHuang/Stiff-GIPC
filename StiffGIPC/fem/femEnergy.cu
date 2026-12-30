@@ -1638,7 +1638,7 @@ __device__ void BuildTwistAndFlipEigenvectors(const Matrix3d& U, const Matrix3d&
     Eigen::Map<M3>(Q.data() + 45) = E + F;
 }
 
-__device__ Matrix<double, 9, 9> __project_StabbleNHK_H_3D1_makePD(
+__device__ void __project_StabbleNHK_H_3D1_makePD(
     Eigen::Matrix<double, 9, 9>&  H,
     double                        I3,
     const double&                 mu,

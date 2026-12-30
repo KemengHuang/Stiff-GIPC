@@ -117,6 +117,46 @@ target_compile_options(gipc
 
 source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${GIPC_SOURCE} ${GIPC_HANDER})
 
+option(BUILD_TESTING "Build regression tests" OFF)
+if(BUILD_TESTING)
+    enable_testing()
+    # Reuse the production CUDA kernels without a second full device link.
+    target_sources(gipc PRIVATE tests/kappa_regression.cu)
+    set_source_files_properties(StiffGIPC/app/gl_main.cu PROPERTIES
+        COMPILE_DEFINITIONS GIPC_TEST_KAPPA)
+    add_test(NAME kappa_regression COMMAND gipc --test-kappa)
+
+    function(add_gipc_test name)
+        add_executable(${name} ${ARGN})
+        target_compile_features(${name} PRIVATE cxx_std_17 cuda_std_17)
+        target_include_directories(${name} PRIVATE "StiffGIPC/")
+        target_compile_definitions(${name} PRIVATE CCCL_IGNORE_MSVC_TRADITIONAL_PREPROCESSOR_WARNING)
+        target_compile_options(${name} PRIVATE "$<TARGET_PROPERTY:gipc,COMPILE_OPTIONS>")
+        target_link_libraries(${name} PRIVATE CUDA::cudart Eigen3::Eigen nlohmann_json::nlohmann_json)
+        set_target_properties(${name} PROPERTIES CUDA_ARCHITECTURES native)
+        add_test(NAME ${name} COMMAND ${name})
+    endfunction()
+
+    add_gipc_test(pcg_regression
+        tests/pcg_regression.cu
+        StiffGIPC/linear_system/solver/pcg_solver.cu
+        StiffGIPC/gipc/utils/timer.cpp)
+    add_gipc_test(scene_regression
+        tests/scene_regression.cpp
+        StiffGIPC/gipc/utils/simple_scene_importer.cpp
+        StiffGIPC/io/load_mesh.cpp
+        StiffGIPC/math/gpu_eigen_libs.cu)
+    target_compile_definitions(scene_regression PRIVATE
+        GIPC_ASSETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/Assets/"
+        GIPC_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/"
+        GIPC_SCENE_TESTING)
+    target_link_libraries(scene_regression PRIVATE metis_partition)
+    add_gipc_test(converter_regression
+        tests/converter_regression.cu
+        StiffGIPC/linear_system/utils/converter.cu
+        StiffGIPC/gipc/utils/timer.cpp)
+endif()
+
 add_subdirectory("MeshProcess")
 
 # Ensure external C libraries use the same dynamic runtime as the executable

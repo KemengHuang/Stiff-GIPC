@@ -750,13 +750,7 @@ void set_case1()
                 transform.block<3, 1>(0, 3) = -Eigen::Vector3d(
                     position_offset.x, position_offset.y, position_offset.z);
 
-                importer.load_geometry(tetMesh,
-                                       3,
-                                       gipc::BodyType::ABD,
-                                       transform,
-                                       1e5,
-                                       assets_dir + "tetMesh/cube.msh",
-                                       ipc.pcg_data.P_type);
+                importer.load_abd(tetMesh, assets_dir + "tetMesh/cube.msh", transform, 1e5);
             }
         }
     }
@@ -780,13 +774,11 @@ void set_case1()
                 transform.block<3, 1>(0, 3) = -Eigen::Vector3d(
                     position_offset.x, position_offset.y, position_offset.z);
 
-                importer.load_geometry(tetMesh,
-                                       3,
-                                       gipc::BodyType::FEM,
-                                       transform,
-                                       Youngth_Modulus,
-                                       assets_dir + "tetMesh/cube.msh",
-                                       ipc.pcg_data.P_type);
+                importer.load_fem(tetMesh,
+                                  assets_dir + "tetMesh/cube.msh",
+                                  transform,
+                                  Youngth_Modulus,
+                                  ipc.pcg_data.P_type);
             }
         }
     }
@@ -806,13 +798,7 @@ void set_case2()
 
     double Youngth_Modulus = 1e4;
     std::string mesh0_path      = assets_dir + "tetMesh/bunny2.msh";
-    importer.load_geometry(tetMesh,
-                           3,
-                           gipc::BodyType::ABD,
-                           transform,
-                           Youngth_Modulus,
-                           mesh0_path,
-                           ipc.pcg_data.P_type);
+    importer.load_abd(tetMesh, mesh0_path, transform, Youngth_Modulus);
 
     position_offset             = make_double3(0, 0.65, 0);
     transform                   = Eigen::Matrix4d::Identity();
@@ -820,14 +806,7 @@ void set_case2()
     transform.block<3, 1>(0, 3) =
         -Eigen::Vector3d(position_offset.x, position_offset.y, position_offset.z);
 
-    std::string mesh1_path = mesh0_path;
-    importer.load_geometry(tetMesh,
-                           3,
-                           gipc::BodyType::FEM,
-                           transform,
-                           Youngth_Modulus,
-                           mesh1_path,
-                           ipc.pcg_data.P_type);
+    importer.load_fem(tetMesh, mesh0_path, transform, Youngth_Modulus, ipc.pcg_data.P_type);
 
 
     position_offset             = make_double3(0, 0, 0);
@@ -837,21 +816,14 @@ void set_case2()
         -Eigen::Vector3d(position_offset.x, position_offset.y, position_offset.z);
     std::string mesh2_path = assets_dir + "triMesh/cloth_high.obj";
 
-    importer.load_geometry(tetMesh,
-                           2,
-                           gipc::BodyType::FEM,
-                           transform,
-                           1e4,
-                           mesh2_path,
-                           ipc.pcg_data.P_type);
+    importer.load_cloth(tetMesh, mesh2_path, transform, ipc.pcg_data.P_type);
 }
 
 void set_case3()
 {
 
     gipc::SimpleSceneImporter importer{assets_dir + "scene/json/wrecking-ball-simple.json",
-                                       assets_dir + "tetMesh/wrecking-ball-mesh/",
-                                       gipc::BodyType::ABD};
+                                       assets_dir + "tetMesh/wrecking-ball-mesh/"};
     importer.import_scene(tetMesh);
 }
 
@@ -870,28 +842,16 @@ void set_case4()
     Eigen::Matrix4d transform = t.matrix();
 
     std::string mesh_path = assets_dir + "triMesh/cloth_high.obj";
-    importer.load_geometry(tetMesh,
-                           2,
-                           gipc::BodyType::FEM,
-                           transform,
-                           1e4,
-                           mesh_path,
-                           ipc.pcg_data.P_type);
+    const auto cloth = importer.load_cloth(tetMesh, mesh_path, transform, ipc.pcg_data.P_type);
 
-    int          fixed_vertex_num = 0;
-    const double eps              = 1e-4;
-    double       max_y            = tetMesh.maxTConer.y;
-    double       min_x            = tetMesh.minTConer.x;
-    double       max_x            = tetMesh.maxTConer.x;
-    for(int i = 0; i < tetMesh.vertexNum; i++)
+    const double eps   = 1e-4;
+    const double max_y = tetMesh.maxTConer.y;
+    const double min_x = tetMesh.minTConer.x;
+    const double max_x = tetMesh.maxTConer.x;
+    const int fixed_vertex_num = tetMesh.fix_vertices(cloth, [=](const double3& v)
     {
-        if(tetMesh.vertexes[i].y > max_y - eps
-           && (tetMesh.vertexes[i].x < min_x + eps || tetMesh.vertexes[i].x > max_x - eps))
-        {
-            tetMesh.boundaryTypies[i] = 1;
-            fixed_vertex_num++;
-        }
-    }
+        return v.y > max_y - eps && (v.x < min_x + eps || v.x > max_x - eps);
+    });
     std::cout << "fixed vertex num: " << fixed_vertex_num << std::endl;
 }
 
@@ -911,23 +871,13 @@ void set_case5()
     std::string mesh_path       = assets_dir + "tetMesh/high_mat.msh";
     double Youngth_Modulus = 1e4;
     ipc.PoissonRate        = 0.48;
-    importer.load_geometry(tetMesh,
-                           3,
-                           gipc::BodyType::FEM,
-                           transform,
-                           Youngth_Modulus,
-                           mesh_path,
-                           ipc.pcg_data.P_type);
-
-    // no gravity
-    for(int i = 0; i < tetMesh.vertexes.size(); i++)
-    {
-        tetMesh.apply_gravity[i] = 0;
-    }
+    const auto solid = importer.load_fem(
+        tetMesh, mesh_path, transform, Youngth_Modulus, ipc.pcg_data.P_type);
 
     const double eps = 1e-4;
-    for(int i = 0; i < tetMesh.vertexNum; i++)
+    for(int i = solid.begin(); i < solid.end(); ++i)
     {
+        tetMesh.apply_gravity[i] = 0;
         if(tetMesh.vertexes[i].x < -0.5 + eps || tetMesh.vertexes[i].x > 0.5 - eps)
         {
             tetMesh.targetIndex.push_back(i);
@@ -967,6 +917,7 @@ void set_case5()
 
 void set_case6()
 {
+    gipc::SimpleSceneImporter importer;
     ipc.pcg_data.P_type = 1;
     double scale      = 0.3;
     double dist       = scale / 2;
@@ -994,10 +945,7 @@ void set_case6()
                 transform.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity() * scale;
                 transform.block<3, 1>(0, 3) = -Eigen::Vector3d(
                     position_offset.x, position_offset.y, position_offset.z);
-                tetMesh.load_tetrahedraMesh(assets_dir + "tetMesh/cube.msh",
-                                            transform,
-                                            1e6,
-                                            gipc::BodyType::ABD);
+                importer.load_abd(tetMesh, assets_dir + "tetMesh/cube.msh", transform, 1e6);
             }
         }
     }
@@ -1018,36 +966,22 @@ void set_case6()
                 transform.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity() * scale;
                 transform.block<3, 1>(0, 3) = -Eigen::Vector3d(
                     position_offset.x, position_offset.y, position_offset.z);
-                tetMesh.load_tetrahedraMesh(assets_dir + "tetMesh/cube.msh",
-                                            transform,
-                                            5e4,
-                                            gipc::BodyType::ABD);
+                importer.load_abd(tetMesh, assets_dir + "tetMesh/cube.msh", transform, 5e4);
             }
         }
     }
-    
-    gipc::SimpleSceneImporter importer;
+
     using Transform = Eigen::Transform<double, 3, Eigen::Affine>;
     Transform t     = Transform::Identity();
     t.scale(1.5);
     t.translate(Eigen::Vector3d(0, 0.35, 0));
     std::string mesh_path = assets_dir + "triMesh/cloth_high.obj";
-    importer.load_geometry(tetMesh,
-                           2,
-                           gipc::BodyType::FEM,
-                           t.matrix(),
-                           1e4,
-                           mesh_path,
-                           ipc.pcg_data.P_type);
-
+    const auto cloth = importer.load_cloth(tetMesh, mesh_path, t.matrix(), ipc.pcg_data.P_type);
     const double eps = 1e-4;
-    for(int i = 0; i < tetMesh.vertexNum; i++)
+    tetMesh.fix_vertices(cloth, [eps](const double3& v)
     {
-        if(tetMesh.vertexes[i].x < -1.5 + eps || tetMesh.vertexes[i].x > 1.5 - eps)
-        {
-            tetMesh.boundaryTypies[i] = 1;
-        }
-    }
+        return v.x < -1.5 + eps || v.x > 1.5 - eps;
+    });
 
     ipc.relative_dhat = 1e-3;
     ipc.strainRate    = 1e6;
@@ -1750,8 +1684,16 @@ void SpecialKey(GLint key, GLint x, GLint y)
 }
 
 
+#ifdef GIPC_TEST_KAPPA
+int run_kappa_regression();
+#endif
+
 int main(int argc, char** argv)
 {
+#ifdef GIPC_TEST_KAPPA
+    if(argc == 2 && std::string_view(argv[1]) == "--test-kappa")
+        return run_kappa_regression();
+#endif
     int batch_steps = 0;
     if(const char* value = std::getenv("GIPC_STEPS"))
         batch_steps = std::max(0, std::atoi(value));
