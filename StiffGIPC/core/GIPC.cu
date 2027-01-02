@@ -1695,6 +1695,26 @@ __global__ inline void moveMemory_1(T* data, int output_start, int input_start, 
     data[output_start + idx] = data[input_start + idx];
 }
 
+// Mollified EE, PP and PE pairs already own a four-vertex slot. Even a
+// zero contribution must replace the previous assembly's indices and blocks.
+__device__ __forceinline__ void write_zero_barrier_triplets(
+    Eigen::Matrix3d* values, int* rows, int* cols, int4 vertices, int offset)
+{
+    const int ids[4] = {vertices.x, vertices.y, vertices.z, vertices.w};
+    constexpr bool upper_only = M12_Off == 10;
+    for(int i = 0; i < 4; ++i)
+    {
+        for(int j = upper_only ? i : 0; j < 4; ++j)
+        {
+            const bool flip = upper_only && ids[i] > ids[j];
+            rows[offset] = flip ? ids[j] : ids[i];
+            cols[offset] = flip ? ids[i] : ids[j];
+            values[offset].setZero();
+            ++offset;
+        }
+    }
+}
+
 __global__ void _calBarrierHessian(const double3*   _vertexes,
                                    const double3*   _rest_vertexes,
                                    const int4*      _collisionPair,
@@ -1833,7 +1853,11 @@ __global__ void _calBarrierHessian(const double3*   _vertexes,
             double c  = __GEIGEN__::__norm(__GEIGEN__::__v_vec_cross(v0, v1));
             double I1 = c * c;
             if(I1 == 0)
+            {
+                write_zero_barrier_triplets(triplet_values, row_ids, col_ids,
+                                            MMCVIDI, matIndex[idx] * 16);
                 return;
+            }
             __GEIGEN__::Matrix12x9d PFPx;
             pFpx_pee(_vertexes[MMCVIDI.x],
                      _vertexes[MMCVIDI.y],
@@ -2045,7 +2069,11 @@ __global__ void _calBarrierHessian(const double3*   _vertexes,
                 double c = __GEIGEN__::__norm(__GEIGEN__::__v_vec_cross(v0, v1)) /*/ __GEIGEN__::__norm(v0)*/;
                 double I1 = c * c;
                 if(I1 == 0)
+                {
+                    write_zero_barrier_triplets(triplet_values, row_ids, col_ids,
+                                                MMCVIDI, matIndex[idx] * 16);
                     return;
+                }
                 __GEIGEN__::Matrix12x9d PFPx;
                 pFpx_ppp(_vertexes[MMCVIDI.x],
                          _vertexes[MMCVIDI.y],
@@ -2409,7 +2437,11 @@ __global__ void _calBarrierHessian(const double3*   _vertexes,
                 double c = __GEIGEN__::__norm(__GEIGEN__::__v_vec_cross(v0, v1)) /*/ __GEIGEN__::__norm(v0)*/;
                 double I1 = c * c;
                 if(I1 == 0)
+                {
+                    write_zero_barrier_triplets(triplet_values, row_ids, col_ids,
+                                                MMCVIDI, matIndex[idx] * 16);
                     return;
+                }
                 __GEIGEN__::Matrix12x9d PFPx;
                 pFpx_ppe(_vertexes[MMCVIDI.x],
                          _vertexes[MMCVIDI.y],
@@ -3270,7 +3302,11 @@ __global__ void _calBarrierGradientAndHessian(const double3*   _vertexes,
             double c = __GEIGEN__::__norm(__GEIGEN__::__v_vec_cross(v0, v1)) /*/ __GEIGEN__::__norm(v0)*/;
             double I1 = c * c;
             if(I1 == 0)
+            {
+                write_zero_barrier_triplets(triplet_values, row_ids, col_ids,
+                                            MMCVIDI, matIndex[idx] * M12_Off);
                 return;
+            }
             double dis;
             _d_EE(_vertexes[MMCVIDI.x],
                   _vertexes[MMCVIDI.y],
@@ -3532,7 +3568,11 @@ __global__ void _calBarrierGradientAndHessian(const double3*   _vertexes,
                 double c = __GEIGEN__::__norm(__GEIGEN__::__v_vec_cross(v0, v1)) /*/ __GEIGEN__::__norm(v0)*/;
                 double I1 = c * c;
                 if(I1 == 0)
+                {
+                    write_zero_barrier_triplets(triplet_values, row_ids, col_ids,
+                                                MMCVIDI, matIndex[idx] * M12_Off);
                     return;
+                }
                 double dis;
                 _d_PP(_vertexes[MMCVIDI.x], _vertexes[MMCVIDI.y], dis);
                 double I2 = dis / dHat;
@@ -4032,7 +4072,11 @@ __global__ void _calBarrierGradientAndHessian(const double3*   _vertexes,
                 double c = __GEIGEN__::__norm(__GEIGEN__::__v_vec_cross(v0, v1)) /*/ __GEIGEN__::__norm(v0)*/;
                 double I1 = c * c;
                 if(I1 == 0)
+                {
+                    write_zero_barrier_triplets(triplet_values, row_ids, col_ids,
+                                                MMCVIDI, matIndex[idx] * M12_Off);
                     return;
+                }
                 double dis;
                 _d_PE(_vertexes[MMCVIDI.x],
                       _vertexes[MMCVIDI.y],

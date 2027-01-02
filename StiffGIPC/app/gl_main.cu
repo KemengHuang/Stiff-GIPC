@@ -1021,7 +1021,7 @@ void initScene()
     std::filesystem::exists(metis_dir) || std::filesystem::create_directory(metis_dir);
     ipc.pcg_data.P_type = 1;
 
-    int scene_no = 5;
+    int scene_no = 2;
     if(const char* value = std::getenv("GIPC_CASE"))
     {
         int requested_case = std::atoi(value);

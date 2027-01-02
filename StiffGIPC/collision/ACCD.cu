@@ -7,6 +7,7 @@
 //
 
 #include "ACCD.cuh"
+#include "edge_edge_geometry.cuh"
 #include <math/gpu_eigen_libs.cuh>
 #include <cmath>
 #include <stdio.h>
@@ -178,87 +179,7 @@ __device__ int _dType_point_triangle(const double3& v0,
 
 __device__ int _dType_edge_edge(const double3& v0, const double3& v1, const double3& v2, const double3& v3)
 {
-    double3 u = __GEIGEN__::__minus(v1, v0);
-    double3 v = __GEIGEN__::__minus(v3, v2);
-    double3 w = __GEIGEN__::__minus(v0, v2);
-
-    double a = __GEIGEN__::__squaredNorm(u);
-    double b = __GEIGEN__::__v_vec_dot(u, v);
-    double c = __GEIGEN__::__squaredNorm(v);
-    double d = __GEIGEN__::__v_vec_dot(u, w);
-    double e = __GEIGEN__::__v_vec_dot(v, w);
-
-    double D  = a * c - b * b;  // always >= 0
-    double tD = D;              // tc = tN / tD, default tD = D >= 0
-    double sN, tN;
-    int    defaultCase = 8;
-    sN                 = (b * e - c * d);
-    if(sN <= 0.0)
-    {  // sc < 0 => the s=0 edge is visible
-        tN          = e;
-        tD          = c;
-        defaultCase = 2;
-    }
-    else if(sN >= D)
-    {  // sc > 1  => the s=1 edge is visible
-        tN          = e + b;
-        tD          = c;
-        defaultCase = 5;
-    }
-    else
-    {
-        tN = (a * e - b * d);
-        if(tN > 0.0 && tN < tD
-           && (__GEIGEN__::__v_vec_dot(w, __GEIGEN__::__v_vec_cross(u, v)) == 0.0
-               || __GEIGEN__::__squaredNorm(__GEIGEN__::__v_vec_cross(u, v)) < 1.0e-20 * a * c))
-        {
-            if(sN < D / 2)
-            {
-                tN          = e;
-                tD          = c;
-                defaultCase = 2;
-            }
-            else
-            {
-                tN          = e + b;
-                tD          = c;
-                defaultCase = 5;
-            }
-        }
-    }
-
-    if(tN <= 0.0)
-    {
-        if(-d <= 0.0)
-        {
-            return 0;
-        }
-        else if(-d >= a)
-        {
-            return 3;
-        }
-        else
-        {
-            return 6;
-        }
-    }
-    else if(tN >= tD)
-    {
-        if((-d + b) <= 0.0)
-        {
-            return 1;
-        }
-        else if((-d + b) >= a)
-        {
-            return 4;
-        }
-        else
-        {
-            return 7;
-        }
-    }
-
-    return defaultCase;
+    return gipc::ee::closest_feature(v0, v1, v2, v3);
 }
 
 __device__ __forceinline__ double point_point_distance(const double3& v0, const double3& v1)
@@ -293,12 +214,7 @@ __device__ __forceinline__ double edge_edge_distance(const double3& v0,
                                                      const double3& v2,
                                                      const double3& v3)
 {
-    double3 b = __GEIGEN__::__v_vec_cross(__GEIGEN__::__minus(v1, v0),
-                                          __GEIGEN__::__minus(v3, v2));  //(v1 - v0).cross(v3 - v2);
-    //if(__GEIGEN__::__norm(b) <1e-6)
-    //    b = __GEIGEN__::__v_vec_cross(__GEIGEN__::__v_vec_cross(__GEIGEN__::__minus(v1, v0), __GEIGEN__::__minus(v2, v0)), __GEIGEN__::__minus(v1, v0));
-    double aTb = __GEIGEN__::__v_vec_dot(__GEIGEN__::__minus(v2, v0), b);  //(v2 - v0).dot(b);
-    return aTb * aTb / __GEIGEN__::__squaredNorm(b);
+    return gipc::ee::distance_squared(v0, v1, v2, v3);
 }
 
 
